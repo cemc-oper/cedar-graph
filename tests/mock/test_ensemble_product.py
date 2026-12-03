@@ -68,6 +68,7 @@ def test_five_to_three_column_reflow_keeps_chart_and_layer_identity_without_fetc
         charts = tuple(panel.charts.values())
         layers = tuple(panel.charts[chart.id].layers["temperature"] for chart in charts)
         first_figure = panel.fig
+        requests_before_reflow = tuple(provider.workflow_requests)
         panel.apply_template(ens_cn(columns=3, control_id="ctl", max_id="max",
                                     basemap=_basemap(), empty_slots={"reserved": Cell(row=0, column=2)}))
         assert panel.effective_config.layout.columns == 3
@@ -76,7 +77,18 @@ def test_five_to_three_column_reflow_keeps_chart_and_layer_identity_without_fetc
         assert tuple(panel.charts[chart.id].layers["temperature"] for chart in charts) == layers
         panel.render()
         assert panel.fig is not first_figure
-        assert len(provider.workflow_requests) == 15
+        assert tuple(panel.charts) == ("ctl", *members, "max")
+        assert len(panel.fig.axes) == len(layers) + 1
+        shared_colorbar = layers[0].results["main"].mappable.colorbar
+        assert shared_colorbar.ax is panel.fig.axes[-1]
+        assert shared_colorbar.ax.get_ylabel() == "°C"
+        for chart, layer in zip(charts, layers):
+            expected = prepared.max_field if chart.id == "max" else prepared.fields[chart.id]
+            assert layer.chart is chart and layer.data is expected
+            assert tuple(layer.results) == ("main",)
+            np.testing.assert_array_equal(layer.results["main"].mappable.levels, shared_colorbar.norm.boundaries)
+        assert len(requests_before_reflow) == 15
+        assert tuple(provider.workflow_requests) == requests_before_reflow
     finally:
         panel.close()
 
