@@ -1,19 +1,24 @@
 """Public reki sources preserve raw values and identity through cn.t2m."""
 
-from dataclasses import asdict, replace
 import json
+from dataclasses import asdict, replace
+from types import SimpleNamespace
 
 import eccodes
 import numpy as np
 import pytest
 import reki
 import xarray as xr
+from cedarkit.plots.workflow.plan import (
+    BoundFieldRequest,
+    CompileContext,
+    public_request_from_field_request,
+)
 from cedarkit_query import Query, QueryError, SourceError
+from reki.diagnostics import collect_io_metrics
 
 from cedar_graph.data import RekiProvider
 from cedar_graph.recipes.workflow_product import select_workflow_product
-from cedarkit.plots.workflow.plan import CompileContext, BoundFieldRequest, public_request_from_field_request
-from reki.diagnostics import collect_io_metrics
 
 
 def _fixture(tmp_path, *, rows=3, columns=4, missing=False):
@@ -43,13 +48,17 @@ def _fixture(tmp_path, *, rows=3, columns=4, missing=False):
     # The file location needs no catalog registration. Dataset declares which
     # parameter definitions interpret named business variables in its contents.
     source = {"kind": "file", "path": str(path), "dataset": "cma_gfs_gmf"}
+    return source, *_temperature_workflow()
+
+
+def _temperature_workflow():
     product = select_workflow_product("cn.t2m")
     workflow = product.compile(CompileContext(
         start_time="2026-08-30T00:00:00Z", forecast_time="24h",
         params={"style_variant": "cn_summer", "model": "CMA-GFS"}))
     node = next(item for item in workflow.nodes if item.request is not None)
     request = BoundFieldRequest(node.id, node.request, node.origin)
-    return source, workflow, request, product
+    return workflow, request, product
 
 
 def test_product_matches_public_reki_dataset_and_preserves_identity(tmp_path):
@@ -168,7 +177,7 @@ def test_plot_adapter_preserves_single_point_spatial_grid_and_rejects_many_times
     array = xr.DataArray([[280.]], dims=("latitude", "longitude"), name="cedarkit.t2m",
                          coords={"time": np.datetime64("2026-08-30"),
                                  "latitude": [30.], "longitude": [110.]})
-    kwargs = dict(report={}, identity={}, reference={})
+    kwargs = {"report": {}, "identity": {}, "reference": {}}
     field = RekiProvider._plot_array(array, **kwargs)
     assert field.dims == ("latitude", "longitude")
     assert field.shape == (1, 1)
@@ -177,6 +186,38 @@ def test_plot_adapter_preserves_single_point_spatial_grid_and_rejects_many_times
     with pytest.raises(QueryError) as caught:
         RekiProvider._plot_array(many, **kwargs)
     assert caught.value.code == "multiple_matches"
+
+
+def test_cmadaas_request_evidence_survives_fetch_cache_and_close():
+    calls = []
+
+    def get_grid(interface, params):
+        calls.append(params.copy())
+        grid = xr.DataArray([[280.]], dims=("latitude", "longitude"),
+                            coords={"latitude": [40.], "longitude": [116.]}, attrs={"units": "K"})
+        return SimpleNamespace(
+            ok=True, data=grid.values, lat_count=1, lon_count=1, user_element_name=params["fcstEle"],
+            request=SimpleNamespace(request_params=""), to_xarray=lambda: grid,
+            metadata={"interface_id": interface, "time": params["time"], "valid_time": params["validTime"],
+                      "level_type": params["levelType"], "level": params["fcstLevel"]},
+        )
+
+    source = {"kind": "cmadaas", "dataset": "cma_gfs_gmf_cmadaas"}
+    _, request, _ = _temperature_workflow()
+    client = SimpleNamespace(callAPI_to_gridArray2D=get_grid)
+    with RekiProvider(source, client=client) as provider:
+        assert provider.check_many([request]) == ["unknown"]
+        assert calls == []
+        raw = provider.fetch(request)
+        cached = provider.fetch(request)
+
+    assert len(calls) == 1
+    xr.testing.assert_identical(raw, cached)
+    reference = json.loads(raw.attrs["source_reference"])
+    assert reference["request"]["fcstEle"] == "TEM"
+    assert [trace.status for trace in provider.trace] == ["ok", "cached"]
+    for trace in provider.trace:
+        assert json.loads(json.dumps(asdict(trace)))["source_reference"] == reference
 
 
 def test_plot_adapter_preserves_statistics_and_encoding():

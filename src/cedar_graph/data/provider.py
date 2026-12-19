@@ -1,16 +1,29 @@
 """Thin bridge binding cedar-graph field requirements to reki sources."""
 from __future__ import annotations
-from dataclasses import dataclass
-import json
-from time import perf_counter
-from typing import Any, Mapping
 
-import xarray as xr
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from time import perf_counter
+from typing import Any
+
 import pandas as pd
 import reki
+import xarray as xr
+from cedarkit.plots.workflow.plan.model import (
+    BoundFieldRequest,
+    public_request_from_field_request,
+)
 from cedarkit_query import QueryError, SourceError
 
-from cedarkit.plots.workflow.plan.model import BoundFieldRequest, public_request_from_field_request
+
+def _metadata_snapshot(value: Any) -> Any:
+    """Detach nested, read-only field metadata for traces and JSON attributes."""
+    if isinstance(value, Mapping):
+        return {key: _metadata_snapshot(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_metadata_snapshot(item) for item in value]
+    return value
 
 
 @dataclass(frozen=True)
@@ -152,7 +165,7 @@ class RekiProvider:
                        "source_reference": json.dumps(reference, sort_keys=True)}
         for key in ("statistical_interval", "value_encoding"):
             if metadata is not None and key in metadata:
-                value.attrs[key] = json.dumps(dict(metadata[key]), sort_keys=True)
+                value.attrs[key] = json.dumps(_metadata_snapshot(metadata[key]), sort_keys=True)
         return value
 
     def _fetch_public(self, request):
@@ -192,7 +205,7 @@ class RekiProvider:
                 value = None
             else:
                 identity = field.identity.to_dict()
-                reference = json.loads(json.dumps(dict(field.metadata.get("source", {}))))
+                reference = _metadata_snapshot(field.metadata.get("source", {}))
                 evidence.update(field_identity=identity, source_reference=reference)
                 value = self._plot_array(field.to_dataarray(name=key.parameter_id),
                                          report=report, identity=identity, reference=reference,
