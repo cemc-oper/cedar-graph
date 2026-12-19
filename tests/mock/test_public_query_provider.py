@@ -16,7 +16,7 @@ from cedarkit.plots.workflow.plan import CompileContext, BoundFieldRequest, publ
 from reki.diagnostics import collect_io_metrics
 
 
-def _fixture(tmp_path):
+def _fixture(tmp_path, *, rows=3, columns=4, missing=False):
     path = tmp_path / "arbitrary-name.grib2"
     message = eccodes.codes_grib_new_from_samples("regular_ll_sfc_grib2")
     try:
@@ -26,13 +26,17 @@ def _fixture(tmp_path):
             "parameterCategory": 0, "parameterNumber": 0,
             "dataDate": 20260830, "dataTime": 0, "significanceOfReferenceTime": 1,
             "forecastTime": 24, "typeOfLevel": "heightAboveGround", "level": 2,
-            "Ni": 4, "Nj": 3, "latitudeOfFirstGridPointInDegrees": 50,
-            "latitudeOfLastGridPointInDegrees": 48, "longitudeOfFirstGridPointInDegrees": 100,
-            "longitudeOfLastGridPointInDegrees": 103, "iDirectionIncrementInDegrees": 1,
+            "Ni": columns, "Nj": rows, "latitudeOfFirstGridPointInDegrees": 50,
+            "latitudeOfLastGridPointInDegrees": 51 - rows, "longitudeOfFirstGridPointInDegrees": 100,
+            "longitudeOfLastGridPointInDegrees": 99 + columns, "iDirectionIncrementInDegrees": 1,
             "jDirectionIncrementInDegrees": 1,
         }.items():
             eccodes.codes_set(message, key, value)
-        eccodes.codes_set_values(message, np.arange(280., 292.))
+        values = np.arange(rows * columns, dtype=float) + 280.
+        if missing:
+            eccodes.codes_set(message, "bitmapPresent", 1)
+            values[0] = eccodes.codes_get(message, "missingValue")
+        eccodes.codes_set_values(message, values)
         path.write_bytes(eccodes.codes_get_message(message))
     finally:
         eccodes.codes_release(message)
@@ -84,6 +88,32 @@ def test_product_matches_public_reki_dataset_and_preserves_identity(tmp_path):
     np.testing.assert_array_equal(raw.values, np.arange(280., 292.).reshape(3, 4))
 
 
+@pytest.mark.parametrize(("rows", "columns", "missing"), [(1, 1, False), (3, 4, True)])
+def test_provider_agrees_with_both_reki_outputs(tmp_path, rows, columns, missing):
+    source, _, request, _ = _fixture(tmp_path, rows=rows, columns=columns, missing=missing)
+    public = public_request_from_field_request(request, source=source)
+    with reki.from_source(public.source, context=public.context) as owner:
+        field = owner.sel(public.queries).one()
+        direct = field.to_dataarray(name=request.key.parameter_id)
+        expected = field.to_xarray().t2m.squeeze(dim=["time", "step", "height_above_ground"])
+        xr.testing.assert_identical(direct, expected.rename(request.key.parameter_id))
+    with RekiProvider(source) as provider:
+        actual = provider.fetch(request)
+        trace = provider.trace[-1]
+    assert actual.shape == (rows, columns)
+    assert actual.isnull().sum().item() == int(missing)
+    np.testing.assert_array_equal(actual.isnull(), direct.isnull())
+    reference = json.loads(json.dumps(dict(field.metadata["source"])))
+    assert trace.query_report == field.report.to_dict()
+    assert trace.field_identity == field.identity.to_dict()
+    assert trace.source_reference == reference
+    assert json.loads(actual.attrs.pop("cedarkit_query_report")) == trace.query_report
+    assert json.loads(actual.attrs.pop("field_identity")) == trace.field_identity
+    assert json.loads(actual.attrs.pop("source_reference")) == trace.source_reference
+    assert json.loads(actual.attrs.pop("value_encoding")) == dict(field.metadata["value_encoding"])
+    xr.testing.assert_identical(actual, direct)
+
+
 def test_preflight_decodes_no_values_and_cache_is_mutation_safe(tmp_path):
     source, _, request, _ = _fixture(tmp_path)
     with RekiProvider(source) as provider:
@@ -93,12 +123,17 @@ def test_preflight_decodes_no_values_and_cache_is_mutation_safe(tmp_path):
         with collect_io_metrics() as cold:
             values = provider.fetch_many((request, request))
         assert cold.snapshot()["value_decode_count"] == 1
+        assert cold.snapshot()["grib_header_scan_count"] == 1
         values[0].values[:] = 999
+        values[0].attrs["units"] = "wrong"
+        values[0].attrs["field_identity"] = "{}"
         with collect_io_metrics() as hot:
             again = provider.fetch(request)
         assert hot.snapshot()["value_decode_count"] == 0
         assert hot.snapshot()["grib_header_scan_count"] == 0
-        np.testing.assert_array_equal(again.values, values[1].values)
+        xr.testing.assert_identical(again, values[1])
+        assert again.attrs["units"] == "K"
+        assert json.loads(again.attrs["field_identity"]) == provider.trace[0].field_identity
         assert [trace.status for trace in provider.trace] == ["ok", "cached", "cached"]
         assert provider.trace[1].query_report == provider.trace[0].query_report
 
@@ -142,3 +177,14 @@ def test_plot_adapter_preserves_single_point_spatial_grid_and_rejects_many_times
     with pytest.raises(QueryError) as caught:
         RekiProvider._plot_array(many, **kwargs)
     assert caught.value.code == "multiple_matches"
+
+
+def test_plot_adapter_preserves_statistics_and_encoding():
+    data = xr.DataArray([[1.]], dims=("latitude", "longitude"), name="cedarkit.rainc")
+    metadata = {
+        "statistical_interval": {"start": "2026-08-30T00:00:00Z", "end": "2026-08-30T06:00:00Z"},
+        "value_encoding": {"packingType": "grid_simple", "bitsPerValue": 16},
+    }
+    value = RekiProvider._plot_array(data, report={}, identity={}, reference={}, metadata=metadata)
+    for name, expected in metadata.items():
+        assert json.loads(value.attrs[name]) == expected
