@@ -72,11 +72,15 @@ with RekiProvider(source) as provider:
     trace = provider.trace
 ```
 
-provider 使用当前公共接口 `from_source(source, context=...) → sel(queries) → one() →
-to_xarray()`。reki 返回 Dataset；绘图适配层只移除已知且长度为一的 time、step、member
-和垂直维度，保留对应标量坐标以及完整空间维度。多个变量或非单值业务维度会显式报错。
-字段身份、原生单位和起报/有效时间随 DataArray 传递，已有单位节点将 K 转为 `degC`。
-图面显示模式、起报时间、有效时间和预报时效；`params.model` 控制模式文字。
+`RekiProvider` 复用 Request v1 的来源映射和上下文，用 `source.sel(queries)` 筛选。
+本例用 `one()` 检查唯一性。配置 `first` 的任务取首个匹配，按成员查询的 `all`
+允许缺场，命中多场会报错。
+
+取得单场后，Provider 调用 `field.to_dataarray(name=key.parameter_id)`。reki 将单值
+时间、时效、成员和垂直维转为标量坐标，保留空间轴，包括只有一个格点的轴。
+Provider 拒绝含多值业务维度的输入，并补充字段身份、来源、统计区间和值编码。
+单位转换节点将气温从 K 转为 `degC`。图面显示模式、起报时间、有效时间和预报时效，
+`params.model` 控制模式文字。
 
 `provider.trace` 每条记录包含节点、状态、结构化错误码、`query_report`、实际
 `field_identity` 和 `source_reference`，可以用 `dataclasses.asdict()` 写入运行清单。
@@ -86,10 +90,9 @@ CMADaaS client 由调用方关闭。直接 service source 的预检查只做 exp
 `unknown`；文件预检查扫描字段头而不解码数值。没有对 region 做隐式裁剪。
 
 从项目根目录运行 `uv run --offline pytest tests/mock/test_public_query_provider.py -q`
-可核对直接 reki Dataset 与 provider 的字段引用、全数组、单位、时间、零预检查解码和
-缓存隔离。样本不写入 Git，也不声称与业务产品数值相同。历史 T15 的 CLI 一致性
-验收义务仍保留；当前 reki CLI 尚未接入本公共 Request 入口，因此这部分须在 CLI
-迁移时重开，不能由绘图测试替代。
+可用合成样本对照 reki 的 Dataset、DataArray 和 Provider 输出，检查字段引用、数值、
+单位、时间、预检解码次数和缓存隔离。同一份 Request 也可以用 `reki request explain`
+核查计划，用 `reki request list` 核查执行报告。
 
 旧 `SourceSpec`、`from_query_catalog` 和其 CatalogSnapshot/CollectionSession
 API 已移除，调用方须使用上述 source mapping 与公共 Request。

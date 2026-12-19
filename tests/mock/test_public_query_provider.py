@@ -130,15 +130,15 @@ def test_absent_field_keeps_cardinality_and_optional_lookup_semantics(tmp_path):
 
 
 def test_plot_adapter_preserves_single_point_spatial_grid_and_rejects_many_times():
-    dataset = xr.Dataset({"t2m": (("time", "latitude", "longitude"), [[[280.]]])},
-                         coords={"time": [np.datetime64("2026-08-30")],
+    array = xr.DataArray([[280.]], dims=("latitude", "longitude"), name="cedarkit.t2m",
+                         coords={"time": np.datetime64("2026-08-30"),
                                  "latitude": [30.], "longitude": [110.]})
-    kwargs = dict(parameter_id="cedarkit.t2m", report={}, identity={}, reference={})
-    field = RekiProvider._plot_array(dataset, **kwargs)
+    kwargs = dict(report={}, identity={}, reference={})
+    field = RekiProvider._plot_array(array, **kwargs)
     assert field.dims == ("latitude", "longitude")
     assert field.shape == (1, 1)
     assert field.time.ndim == 0
-    many = xr.concat([dataset, dataset.assign_coords(time=[np.datetime64("2026-08-31")])], dim="time")
+    many = xr.concat([array, array.assign_coords(time=np.datetime64("2026-08-31"))], dim="time")
     with pytest.raises(QueryError) as caught:
         RekiProvider._plot_array(many, **kwargs)
     assert caught.value.code == "multiple_matches"

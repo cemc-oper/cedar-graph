@@ -37,7 +37,7 @@ class ProviderTrace:
 class RekiProvider:
     """Own a public reki source and adapt single fields for plotting.
 
-    Source declarations use the public v1 Query/Dataset interface.
+    Source declarations use the public v1 request format.
     """
     def __init__(self, source_spec: Mapping[str, Any], *,
                  context: Mapping[str, Any] | str | None = None, client=None,
@@ -136,24 +136,17 @@ class RekiProvider:
         return self._query_source.sel(public.queries)
 
     @staticmethod
-    def _plot_array(dataset, *, parameter_id, report, identity, reference, metadata=None):
-        """Select one variable and collapse only singleton business axes.
-
-        Spatial axes, including one-point grids, remain intact. Scalar identity
-        coordinates retain the actual time, step, member and vertical selection.
-        """
-        if not isinstance(dataset, xr.Dataset) or len(dataset.data_vars) != 1:
-            raise QueryError("multiple_variables", "/result", "plotting requires exactly one Dataset variable")
-        value = dataset[next(iter(dataset.data_vars))]
+    def _plot_array(value: xr.DataArray, *, report, identity, reference, metadata=None):
+        """Validate a single plot field and attach its execution evidence."""
+        if not isinstance(value, xr.DataArray):
+            raise QueryError("multiple_variables", "/result", "plotting requires a single DataArray")
         axes = {"time", "step", "member", "pressure", "height_above_ground",
                 "height_above_sea", "depth_below_land", "model_level"}
         for axis in axes.intersection(value.dims):
             if value.sizes[axis] != 1:
                 raise QueryError("multiple_matches", "/result", "plotting requires singleton business axes",
                                  {"axis": axis, "size": value.sizes[axis]})
-            value = value.isel({axis: 0}, drop=False)
-        value = value.rename(parameter_id)
-        value.attrs = {**dataset.attrs, **value.attrs,
+        value.attrs = {**value.attrs,
                        "cedarkit_query_report": json.dumps(report, sort_keys=True),
                        "field_identity": json.dumps(identity, sort_keys=True),
                        "source_reference": json.dumps(reference, sort_keys=True)}
@@ -201,7 +194,7 @@ class RekiProvider:
                 identity = field.identity.to_dict()
                 reference = json.loads(json.dumps(dict(field.metadata.get("source", {}))))
                 evidence.update(field_identity=identity, source_reference=reference)
-                value = self._plot_array(field.to_xarray(), parameter_id=key.parameter_id,
+                value = self._plot_array(field.to_dataarray(name=key.parameter_id),
                                          report=report, identity=identity, reference=reference,
                                          metadata=field.metadata)
         except Exception as exc:
